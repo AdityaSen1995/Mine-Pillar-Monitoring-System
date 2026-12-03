@@ -1,569 +1,557 @@
-/* Browser implementation of the Mine Pillar Monitoring notebook. */
-'use strict';
+(() => {
+  'use strict';
 
-const CONFIG = Object.freeze({
-  utmZone: 45,
-  hemisphere: 'N',
-  inclusiveDays: true,
-  useElevationIfAvailable: true,
-  minZoom: 10,
-  maxZoom: 18,
-  startZoom: 17
-});
+  const REFERENCE_RATE = 3;
+  const REFERENCE_INVERSE_RATE = 1 / REFERENCE_RATE;
+  const DAY_MS = 86400000;
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    csv: $('csv-file'), select: $('select-file'), run: $('run-code'), fileName: $('file-name'),
+    loaded: $('loaded-status'), classification: $('classification-status'),
+    equation: $('equation'), pillar: $('pillar-select'), graph: $('graph'), feedback: $('feedback'),
+    saveGraph: $('save-graph'), exportSafe: $('export-safe'),
+    exportUnsafe: $('export-unsafe'), exportReport: $('export-report')
+  };
+  let sourceFile = null;
+  let results = [];
+  let resultById = new Map();
+  let activeResult = null;
 
-const $ = (id) => document.getElementById(id);
-const ui = {
-  pastInput: $('past-file'), presentInput: $('present-file'),
-  pastName: $('past-name'), presentName: $('present-name'),
-  run: $('run'), clearPast: $('clear-past'), status: $('status'),
-  mapStatus: $('map-status'), note: $('layout-note'),
-  shell: $('map-shell'), grid: $('grid-toggle'), arrows: $('arrows-toggle'),
-  snapshot: $('snapshot'), exportReport: $('export-report')
-};
+  drawChart(ui.graph, null);
 
-let map = null;
-let survey = null;
-let renderedPillars = [];
-let regularArrowLayers = [];
-let surveyLayers = [];
-let gridLayer = null;
-let gridOn = false;
-let allArrows = false;
-let currentBounds = null;
-let resizeObserver = null;
+  ui.select.addEventListener('click', () => ui.csv.click());
+  ui.csv.addEventListener('change', () => {
+    sourceFile = ui.csv.files?.[0] || null;
+    ui.fileName.textContent = sourceFile ? sourceFile.name : 'No CSV file selected';
+    clearResults();
+    ui.run.disabled = !sourceFile;
+    setFeedback(sourceFile ? 'CSV selected. Click Run Code to analyze it.' : '');
+  });
+  ui.run.addEventListener('click', runAnalysis);
+  ui.pillar.addEventListener('change', () => showResult(resultById.get(ui.pillar.value)));
+  ui.saveGraph.addEventListener('click', saveCurrentGraph);
+  ui.exportSafe.addEventListener('click', () => exportCategory('Safe'));
+  ui.exportUnsafe.addEventListener('click', () => exportCategory('Unsafe'));
+  ui.exportReport.addEventListener('click', exportReport);
 
-const utmCrs = `EPSG:${(CONFIG.hemisphere === 'N' ? 32600 : 32700) + CONFIG.utmZone}`;
-
-ui.pastInput.addEventListener('change', () => updateFileName(ui.pastInput, ui.pastName));
-ui.presentInput.addEventListener('change', () => updateFileName(ui.presentInput, ui.presentName));
-$('past-select').addEventListener('click', () => openFilePicker(ui.pastInput));
-$('present-select').addEventListener('click', () => openFilePicker(ui.presentInput));
-ui.clearPast.addEventListener('click', () => {
-  ui.pastInput.value = '';
-  ui.pastName.textContent = 'No file selected';
-  ui.status.textContent = 'Past CSV cleared. Click Run to plot the present survey as new pillars.';
-});
-ui.run.addEventListener('click', runDashboard);
-ui.grid.addEventListener('click', toggleGrid);
-ui.arrows.addEventListener('click', toggleArrows);
-ui.snapshot.addEventListener('click', saveSnapshot);
-ui.exportReport.addEventListener('click', exportReport);
-
-function openFilePicker(input) {
-  // Keep the picker call synchronous inside the trusted button-click handler.
-  try {
-    if (typeof input.showPicker === 'function') input.showPicker();
-    else input.click();
-  } catch (_) {
-    input.click();
+  function setFeedback(message, error = false) {
+    ui.feedback.textContent = message || '';
+    ui.feedback.className = `feedback${message ? (error ? ' error' : ' success') : ''}`;
   }
-}
 
-window.addEventListener('error', event => {
-  if (event.message && /proj4|L is not defined|ExcelJS/.test(event.message)) {
-    ui.status.textContent = 'A required map library did not load. Check your internet connection, then refresh the page.';
+  function clearResults() {
+    results = [];
+    resultById = new Map();
+    activeResult = null;
+    ui.loaded.textContent = '';
+    ui.classification.textContent = '';
+    ui.equation.textContent = 'Select a CSV file, then click Run Code.';
+    ui.pillar.replaceChildren(new Option('No results', ''));
+    ui.pillar.disabled = true;
+    ui.saveGraph.disabled = true;
+    ui.exportSafe.disabled = true;
+    ui.exportUnsafe.disabled = true;
+    ui.exportReport.disabled = true;
+    drawChart(ui.graph, null);
   }
-});
 
-function updateFileName(input, label) {
-  label.textContent = input.files?.[0]?.name || 'No file selected';
-  label.title = input.files?.[0]?.name || '';
-  ui.status.textContent = input.files?.[0]
-    ? 'File selection changed. Click Run to update the map.'
-    : 'No file selected.';
-}
-
-function parseCsv(text, filename) {
-  text = text.replace(/^\uFEFF/, '');
-  const rows = [];
-  let row = [], field = '', quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quoted) {
-      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
-      else if (ch === '"') quoted = false;
-      else field += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ',') { row.push(field); field = ''; }
-    else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text[i + 1] === '\n') i++;
-      row.push(field); field = '';
-      if (row.some(value => value.trim() !== '')) rows.push(row);
-      row = [];
-    } else field += ch;
-  }
-  if (field.length || row.length) { row.push(field); rows.push(row); }
-  if (!rows.length) throw new Error(`${filename}: CSV has no data rows.`);
-  const headers = rows.shift().map(value => value.trim());
-  const required = ['ID', 'Date', 'Easting', 'Northing'];
-  const missing = required.filter(name => !headers.includes(name));
-  if (missing.length) throw new Error(`${filename}: missing columns ${missing.join(', ')}.`);
-  const hasElevation = headers.includes('Elevation');
-  const seen = new Set();
-  const data = rows.map((values, rowIndex) => {
-    const record = Object.fromEntries(headers.map((name, index) => [name, (values[index] ?? '').trim()]));
-    const id = record.ID;
-    if (!id) throw new Error(`${filename}: row ${rowIndex + 2} has a blank ID.`);
-    if (seen.has(id)) throw new Error(`${filename}: duplicate ID ${id}.`);
-    seen.add(id);
-    record._date = parseDate(record.Date, filename, rowIndex + 2);
-    for (const key of ['Easting', 'Northing', ...(hasElevation ? ['Elevation'] : [])]) {
-      const value = Number(record[key]);
-      if (!Number.isFinite(value)) throw new Error(`${filename}: invalid ${key} on row ${rowIndex + 2}.`);
-      record[key] = value;
+  async function runAnalysis() {
+    if (!sourceFile) {
+      setFeedback('Select a CSV file first.', true);
+      return;
     }
-    return record;
-  });
-  if (!data.length) throw new Error(`${filename}: CSV has no data rows.`);
-  return {data, hasElevation};
-}
+    ui.run.disabled = true;
+    ui.run.textContent = 'Running…';
+    clearResults();
+    setFeedback('Reading the CSV and fitting the pillar trends…');
+    try {
+      const csvText = await sourceFile.text();
+      results = analyzeCsv(csvText);
+      resultById = new Map(results.map((result) => [result.pillarId, result]));
+      ui.loaded.textContent = `CSV file loaded: ${sourceFile.name}`;
 
-function parseDate(value, filename, row) {
-  const match = /^(\d{2})-(\d{2})-(\d{4})$/.exec(value);
-  if (!match) throw new Error(`${filename}: dates must use dd-mm-yyyy (row ${row}).`);
-  const [, dd, mm, yyyy] = match;
-  const date = new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)));
-  if (date.getUTCDate() !== Number(dd) || date.getUTCMonth() !== Number(mm) - 1)
-    throw new Error(`${filename}: invalid date ${value} on row ${row}.`);
-  return date;
-}
+      const safe = results.filter((result) => result.safetyStatus === 'Safe');
+      const unsafe = results.filter((result) => result.safetyStatus === 'Unsafe');
+      ui.classification.innerHTML = `${results.length} pillars analyzed — ${safe.length} Safe: ${escapeHtml(safe.map((r) => r.pillarId).join(', ') || 'None')}<br>${unsafe.length} Unsafe: ${escapeHtml(unsafe.map((r) => r.pillarId).join(', ') || 'None')}`;
 
-function formatDate(date) {
-  if (!date) return '';
-  return `${String(date.getUTCDate()).padStart(2, '0')}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${date.getUTCFullYear()}`;
-}
-
-function transformCoordinate(easting, northing) {
-  ensureProjection();
-  const [longitude, latitude] = proj4(utmCrs, 'EPSG:4326', [easting, northing]);
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 85)
-    throw new Error('Coordinates cannot be displayed; check UTM zone and units.');
-  return {latitude, longitude};
-}
-
-function ensureProjection() {
-  if (typeof proj4 === 'undefined') throw new Error('The coordinate conversion library did not load. Check your internet connection and refresh the page.');
-  if (!proj4.defs(utmCrs)) {
-    proj4.defs(utmCrs, `+proj=utm +zone=${CONFIG.utmZone} ${CONFIG.hemisphere === 'S' ? '+south ' : ''}+datum=WGS84 +units=m +no_defs`);
-  }
-}
-
-// Vincenty inverse calculation on WGS84, returning initial bearing and metres.
-function geodesic(lat1, lon1, lat2, lon2) {
-  const a = 6378137, f = 1 / 298.257223563, b = (1 - f) * a;
-  const toRad = Math.PI / 180;
-  const U1 = Math.atan((1 - f) * Math.tan(lat1 * toRad));
-  const U2 = Math.atan((1 - f) * Math.tan(lat2 * toRad));
-  const L = (lon2 - lon1) * toRad;
-  let lambda = L, previous, sinSigma, cosSigma, sigma, sinAlpha, cosSqAlpha, cos2SigmaM;
-  for (let i = 0; i < 200; i++) {
-    const sinLambda = Math.sin(lambda), cosLambda = Math.cos(lambda);
-    sinSigma = Math.sqrt((Math.cos(U2) * sinLambda) ** 2 +
-      (Math.cos(U1) * Math.sin(U2) - Math.sin(U1) * Math.cos(U2) * cosLambda) ** 2);
-    if (sinSigma === 0) return {distance: 0, bearing: 0};
-    cosSigma = Math.sin(U1) * Math.sin(U2) + Math.cos(U1) * Math.cos(U2) * cosLambda;
-    sigma = Math.atan2(sinSigma, cosSigma);
-    sinAlpha = Math.cos(U1) * Math.cos(U2) * sinLambda / sinSigma;
-    cosSqAlpha = 1 - sinAlpha * sinAlpha;
-    cos2SigmaM = cosSqAlpha ? cosSigma - 2 * Math.sin(U1) * Math.sin(U2) / cosSqAlpha : 0;
-    const C = f / 16 * cosSqAlpha * (4 + f * (4 - 3 * cosSqAlpha));
-    previous = lambda;
-    lambda = L + (1 - C) * f * sinAlpha * (sigma + C * sinSigma *
-      (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM ** 2)));
-    if (Math.abs(lambda - previous) < 1e-12) break;
-  }
-  if (Math.abs(lambda - previous) >= 1e-8) return sphericalGeodesic(lat1, lon1, lat2, lon2);
-  const uSq = cosSqAlpha * (a * a - b * b) / (b * b);
-  const A = 1 + uSq / 16384 * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
-  const B = uSq / 1024 * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
-  const deltaSigma = B * sinSigma * (cos2SigmaM + B / 4 *
-    (cosSigma * (-1 + 2 * cos2SigmaM ** 2) - B / 6 * cos2SigmaM *
-    (-3 + 4 * sinSigma ** 2) * (-3 + 4 * cos2SigmaM ** 2)));
-  const distance = b * A * (sigma - deltaSigma);
-  const bearing = Math.atan2(Math.cos(U2) * Math.sin(lambda),
-    Math.cos(U1) * Math.sin(U2) - Math.sin(U1) * Math.cos(U2) * Math.cos(lambda)) / toRad;
-  return {distance, bearing: (bearing + 360) % 360};
-}
-
-function sphericalGeodesic(lat1, lon1, lat2, lon2) {
-  const r = Math.PI / 180, p1 = lat1 * r, p2 = lat2 * r, dl = (lon2 - lon1) * r, dp = p2 - p1;
-  const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
-  const d = 2 * 6371008.8 * Math.asin(Math.sqrt(Math.min(1, h)));
-  const bearing = Math.atan2(Math.sin(dl) * Math.cos(p2),
-    Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / r;
-  return {distance: d, bearing: (bearing + 360) % 360};
-}
-
-async function calculate(pastFile, presentFile) {
-  const presentParsed = parseCsv(await presentFile.text(), presentFile.name);
-  const pastParsed = pastFile ? parseCsv(await pastFile.text(), pastFile.name) : {data: [], hasElevation: presentParsed.hasElevation};
-  if (CONFIG.useElevationIfAvailable && pastFile && pastParsed.hasElevation !== presentParsed.hasElevation)
-    throw new Error('Elevation must be supplied in both CSVs, or neither.');
-  const pastById = new Map(pastParsed.data.map(row => [row.ID, row]));
-  const pastIds = new Set(pastParsed.data.map(row => row.ID));
-  const output = presentParsed.data.map(current => {
-    const previous = pastById.get(current.ID) || null;
-    const presentPosition = transformCoordinate(current.Easting, current.Northing);
-    const record = {
-      ID: current.ID, Date_present: current._date,
-      Easting_present: current.Easting, Northing_present: current.Northing,
-      Elevation_present: presentParsed.hasElevation ? current.Elevation : null,
-      present_lat: presentPosition.latitude, present_long: presentPosition.longitude,
-      is_present_only: !previous, color: 'pink',
-      dXY: null, dZ: null, TD: null, 'TD/n_days': null, bearing: null, n_days: null,
-      Date_past: null, Easting_past: null, Northing_past: null, Elevation_past: null
-    };
-    if (!previous) return record;
-    const elapsed = Math.floor((current._date - previous._date) / 86400000);
-    if (elapsed <= 0) throw new Error(`Every present date must be later than its matching past date (pillar ${current.ID}).`);
-    const pastPosition = transformCoordinate(previous.Easting, previous.Northing);
-    const move = geodesic(pastPosition.latitude, pastPosition.longitude,
-      presentPosition.latitude, presentPosition.longitude);
-    record.Date_past = previous._date;
-    record.Easting_past = previous.Easting;
-    record.Northing_past = previous.Northing;
-    record.Elevation_past = pastParsed.hasElevation ? previous.Elevation : null;
-    record.n_days = elapsed + (CONFIG.inclusiveDays ? 1 : 0);
-    record.bearing = move.bearing;
-    record.dXY = move.distance * 1000;
-    record.dZ = pastParsed.hasElevation ? Math.abs(current.Elevation - previous.Elevation) * 1000 : 0;
-    record.TD = Math.hypot(record.dXY, record.dZ);
-    record['TD/n_days'] = record.TD / record.n_days;
-    record.color = record['TD/n_days'] >= 5 ? 'red' : record['TD/n_days'] >= 3 ? '#FFD700' : 'lightgreen';
-    record.is_present_only = false;
-    return record;
-  });
-  return {
-    rows: output,
-    pastOnlyIds: [...pastIds].filter(id => !new Set(presentParsed.data.map(row => row.ID)).has(id)).sort(),
-    mode: !pastFile ? 'Present survey only (no past data)' : pastParsed.hasElevation ? '3D (with elevation)' : '2D (horizontal only)'
-  };
-}
-
-function initMap() {
-  if (map) return;
-  if (typeof L === 'undefined') throw new Error('The map library did not load. Check your internet connection and refresh the page.');
-  ensureProjection();
-  map = L.map('map', {
-    zoomControl: true, minZoom: CONFIG.minZoom, maxZoom: CONFIG.maxZoom,
-    zoomSnap: 0.25, zoomDelta: 0.25, wheelPxPerZoomLevel: 120,
-    preferCanvas: true, attributionControl: true
-  });
-  map.createPane('grid'); map.getPane('grid').style.zIndex = 350;
-  map.createPane('arrows'); map.getPane('arrows').style.zIndex = 450;
-  map.createPane('points'); map.getPane('points').style.zIndex = 500;
-  map.createPane('labels'); map.getPane('labels').style.zIndex = 550;
-  L.tileLayer('https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
-    attribution: 'Map data © Google', maxZoom: CONFIG.maxZoom,
-    maxNativeZoom: CONFIG.maxZoom, crossOrigin: 'anonymous'
-  }).addTo(map);
-  map.on('moveend zoomend resize', () => { if (gridOn) drawGrid(); placeLabels(); });
-  addNorthArrow();
-  addLegend();
-  resizeObserver = new ResizeObserver(() => {
-    if (!map) return;
-    map.invalidateSize({pan: false});
-    if (gridOn) drawGrid();
-    placeLabels();
-  });
-  resizeObserver.observe($('map-shell'));
-}
-
-function addNorthArrow() {
-  const control = L.control({position: 'topright'});
-  control.onAdd = () => {
-    const div = L.DomUtil.create('div', 'north-arrow');
-    div.innerHTML = 'N<span>↑</span>';
-    return div;
-  };
-  control.addTo(map);
-}
-
-function addLegend() {
-  const control = L.control({position: 'bottomleft'});
-  control.onAdd = () => {
-    const div = L.DomUtil.create('div', 'legend');
-    div.innerHTML = `<div class="legend-title">Legend</div>
-      <div class="legend-row"><i class="legend-dot" style="background:lightgreen"></i>Safe pillar</div>
-      <div class="legend-row"><i class="legend-dot" style="background:#FFD700"></i>Threshold pillar</div>
-      <div class="legend-row"><i class="legend-dot" style="background:red"></i>Unsafe pillar</div>
-      <div class="legend-row"><i class="legend-dot" style="background:pink"></i>New pillar</div>
-      <div class="legend-rule"></div>
-      <div class="legend-row"><span class="legend-arrow" style="color:lightgreen">➜</span>&lt;3 mm/d</div>
-      <div class="legend-row"><span class="legend-arrow" style="color:#FFD700">➜</span>&gt;3 mm/d</div>
-      <div class="legend-row"><span class="legend-arrow" style="color:red">➜</span>&gt;5 mm/d</div>`;
-    L.DomEvent.disableClickPropagation(div);
-    return div;
-  };
-  control.addTo(map);
-}
-
-function divMarker(latlng, className, html, size, anchor, pane) {
-  return L.marker(latlng, {
-    pane,
-    interactive: false,
-    icon: L.divIcon({className, html, iconSize: size, iconAnchor: anchor})
-  });
-}
-
-function renderMap(result) {
-  initMap();
-  clearMapData();
-  survey = result;
-  const points = result.rows;
-  const highGroup = L.layerGroup().addTo(map);
-  surveyLayers.push(highGroup);
-  regularArrowLayers = [];
-  renderedPillars = [];
-  points.forEach(row => {
-    const loc = [row.present_lat, row.present_long];
-    const rate = row['TD/n_days'];
-    if (Number.isFinite(row.dXY) && row.dXY > 1e-6) {
-      const color = row.color;
-      const arrowHtml = `<div style="width:50px;height:50px;transform:rotate(${row.bearing}deg);transform-origin:25px 45px;pointer-events:none">
-        <div style="position:absolute;left:23px;top:12px;width:4px;height:33px;background:${color}"></div>
-        <div style="position:absolute;left:16px;top:0;border-left:9px solid transparent;border-right:9px solid transparent;border-bottom:15px solid ${color}"></div></div>`;
-      const arrow = divMarker(loc, '', arrowHtml, [50, 50], [25, 45], 'arrows');
-      if (rate > 3) arrow.addTo(highGroup);
-      else regularArrowLayers.push(arrow);
-    }
-    const pointHtml = `<div style="width:16px;height:16px;border:2px solid black;border-radius:50%;background:${row.color};box-sizing:border-box"></div>`;
-    const pointMarker=divMarker(loc, '', pointHtml, [16, 16], [8, 8], 'points').addTo(map);
-    surveyLayers.push(pointMarker);
-    const id = escapeHtml(row.ID);
-    const bearing = Number.isFinite(row.bearing) && row.dXY > 1e-6 ? `${row.bearing.toFixed(1)}°` : 'N/A';
-    const label = row.is_present_only ? `<div class="pillar-label">${id}</div>` :
-      `<div class="pillar-label"><span class="pillar-id">${id}</span><br>${rate.toFixed(1)} mm/d<br>${bearing}</div>`;
-    const marker = divMarker(loc, '', label, [120, 48], [-12, -8], 'labels').addTo(map);
-    surveyLayers.push(marker);
-    renderedPillars.push(marker);
-  });
-  map.fitBounds(L.latLngBounds(points.map(row => [row.present_lat, row.present_long])), {
-    padding: [65, 65], maxZoom: CONFIG.maxZoom
-  });
-  map.once('moveend', placeLabels);
-  if (allArrows) regularArrowLayers.forEach(layer => layer.addTo(map));
-  if (gridOn) drawGrid();
-  setTimeout(() => { map.invalidateSize(); placeLabels(); }, 150);
-}
-
-function clearMapData() {
-  if (!map) return;
-  if (gridLayer) map.removeLayer(gridLayer);
-  surveyLayers.forEach(layer=>map.removeLayer(layer));
-  regularArrowLayers.forEach(layer=>map.removeLayer(layer));
-  // Preserve the basemap, Leaflet controls, north arrow and legend on reruns.
-  surveyLayers=[];
-  regularArrowLayers = [];
-  renderedPillars = [];
-  gridLayer = null;
-}
-
-function toggleArrows() {
-  allArrows = !allArrows;
-  ui.arrows.setAttribute('aria-pressed', String(allArrows));
-  ui.arrows.textContent = allArrows ? 'Arrows: All' : 'Arrows: >3';
-  if (!map) return;
-  if (allArrows) regularArrowLayers.forEach(layer => layer.addTo(map));
-  else regularArrowLayers.forEach(layer => map.removeLayer(layer));
-}
-
-function toggleGrid() {
-  gridOn = !gridOn;
-  ui.grid.setAttribute('aria-pressed', String(gridOn));
-  ui.grid.textContent = gridOn ? 'Grid: On' : 'Grid: Off';
-  if (!map) return;
-  if (gridOn) drawGrid();
-  else if (gridLayer) { map.removeLayer(gridLayer); gridLayer = null; }
-}
-
-function drawGrid() {
-  if (!map || !gridOn) return;
-  if (gridLayer) map.removeLayer(gridLayer);
-  gridLayer = L.layerGroup().addTo(map);
-  const bounds = map.getBounds();
-  const corners = [bounds.getNorthWest(), bounds.getNorthEast(), bounds.getSouthWest(), bounds.getSouthEast()];
-  const xy = corners.map(point => proj4('EPSG:4326', utmCrs, [point.lng, point.lat]));
-  const minE = Math.min(...xy.map(p => p[0])), maxE = Math.max(...xy.map(p => p[0]));
-  const minN = Math.min(...xy.map(p => p[1])), maxN = Math.max(...xy.map(p => p[1]));
-  const span = Math.max(maxE - minE, maxN - minN);
-  const step = niceGridStep(span / 7);
-  const toGeo = (e,n) => {
-    const p=proj4(utmCrs,'EPSG:4326',[e,n]);
-    return [p[1],p[0]];
-  };
-  for (let e=Math.floor(minE/step)*step; e<=maxE+step; e+=step) {
-    const pts=[];
-    for (let n=minN-step; n<=maxN+step; n+=Math.max(step/6,10)) pts.push(toGeo(e,n));
-    L.polyline(pts,{pane:'grid',color:'#fff',weight:1,opacity:.7,interactive:false}).addTo(gridLayer);
-    const pos=toGeo(e,minN+step*.05);
-    L.marker(pos,{pane:'grid',interactive:false,icon:L.divIcon({className:'',html:`<div class="grid-label">E ${Math.round(e)} m</div>`,iconSize:null,iconAnchor:[0,0]})}).addTo(gridLayer);
-  }
-  for (let n=Math.floor(minN/step)*step; n<=maxN+step; n+=step) {
-    const pts=[];
-    for (let e=minE-step; e<=maxE+step; e+=Math.max(step/6,10)) pts.push(toGeo(e,n));
-    L.polyline(pts,{pane:'grid',color:'#fff',weight:1,opacity:.7,interactive:false}).addTo(gridLayer);
-    const pos=toGeo(minE+step*.05,n);
-    L.marker(pos,{pane:'grid',interactive:false,icon:L.divIcon({className:'',html:`<div class="grid-label">N ${Math.round(n)} m</div>`,iconSize:null,iconAnchor:[0,0]})}).addTo(gridLayer);
-  }
-}
-
-function niceGridStep(value) {
-  const power=10**Math.floor(Math.log10(Math.max(1,value)));
-  const fraction=value/power;
-  return (fraction<=1?1:fraction<=2?2:fraction<=5?5:10)*power;
-}
-
-function placeLabels() {
-  if (!map || !renderedPillars.length) return;
-  const mapRect=map.getContainer().getBoundingClientRect();
-  const obstacles=[...map.getContainer().querySelectorAll(
-    '.leaflet-points-pane .leaflet-marker-icon > div,.leaflet-arrows-pane .leaflet-marker-icon > div > div,.leaflet-control,.grid-label')]
-    .map(el=>el.getBoundingClientRect()).filter(r=>r.width&&r.height);
-  const placed=[];
-  const candidates=[[12,-8],[12,8],[-12,-8],[-12,8],[0,-20],[0,20],[22,0],[-22,0],
-    [18,-18],[18,18],[-18,-18],[-18,18],[0,-30],[0,30]];
-  const overlap=(a,b)=>a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;
-  renderedPillars.forEach(marker=>{
-    const icon=marker.getElement(), label=icon?.querySelector('.pillar-label');
-    if(!label) return;
-    const pt=map.latLngToContainerPoint(marker.getLatLng());
-    label.style.visibility='hidden';
-    let selected=null, best=Infinity;
-    for (const [dx,dy] of candidates) {
-      const r=label.getBoundingClientRect();
-      const width=r.width,height=r.height;
-      const left=pt.x+dx,right=left+width,top=pt.y+dy,bottom=top+height;
-      if(left<2||top<2||right>mapRect.width-2||bottom>mapRect.height-2) continue;
-      const box={left,right,top,bottom};
-      let score=0;
-      for(const obstacle of obstacles) if(overlap(box,obstacle)) score+=1000;
-      for(const previous of placed) if(overlap(box,previous)) score+=1000;
-      const id=label.querySelector('.pillar-id');
-      if(id) {
-        const idRect=id.getBoundingClientRect();
-        // Keep the ID near the point while testing placements.
-        if(Math.hypot((left+idRect.width/2)-pt.x,(top+idRect.height/2)-pt.y)>42) score+=30;
+      ui.pillar.replaceChildren();
+      const ordered = [...safe, ...unsafe, ...results.filter((r) => r.safetyStatus === 'Unclassified')];
+      for (const result of ordered) {
+        ui.pillar.add(new Option(`${result.safetyStatus} — ${result.pillarId}`, result.pillarId));
       }
-      score+=Math.hypot(dx,dy);
-      if(score<best){best=score;selected={box,dx,dy};}
-      if(score<42) break;
+      ui.pillar.disabled = ordered.length === 0;
+      ui.saveGraph.disabled = ordered.length === 0;
+      ui.exportReport.disabled = ordered.length === 0;
+      ui.exportSafe.disabled = safe.length === 0;
+      ui.exportUnsafe.disabled = unsafe.length === 0;
+
+      if (!results.length) {
+        ui.equation.textContent = 'No pillar IDs were found in the CSV file.';
+        setFeedback('No pillar IDs were found.', true);
+        return;
+      }
+      const first = results[0];
+      ui.pillar.value = first.pillarId;
+      showResult(first);
+      setFeedback(`Analysis complete: ${results.length} pillar${results.length === 1 ? '' : 's'} processed.`);
+    } catch (error) {
+      setFeedback(error.message || String(error), true);
+    } finally {
+      ui.run.disabled = !sourceFile;
+      ui.run.textContent = 'Run Code';
     }
-    if(!selected){label.style.visibility='visible';return;}
-    label.style.transform=`translate(${selected.dx}px, ${selected.dy}px)`;
-    label.style.visibility='visible';
-    placed.push(selected.box);
-  });
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-}
-
-async function runDashboard() {
-  if (ui.run.disabled) return;
-  const presentFile=ui.presentInput.files?.[0];
-  if (!presentFile) { ui.status.textContent='Select the present CSV file first.'; return; }
-  ui.run.disabled=true;
-  ui.status.textContent='Calculating pillar movement and preparing the map…';
-  try {
-    const result=await calculate(ui.pastInput.files?.[0] || null,presentFile);
-    renderMap(result);
-    const presentOnly=result.rows.filter(row=>row.is_present_only).map(row=>row.ID);
-    const listedPastOnly=result.pastOnlyIds.length?result.pastOnlyIds.join(', '):'None';
-    ui.status.innerHTML=`<b>${result.rows.length} pillars loaded.</b> ${escapeHtml(result.mode)}; UTM ${CONFIG.utmZone}${CONFIG.hemisphere}; ${CONFIG.inclusiveDays?'inclusive':'elapsed'} day count. Initial arrows: rate &gt;3 mm/day. Pan or zoom to separate nearby labels.<br><b>Present-only pillars (pink): ${presentOnly.length}</b> — ${escapeHtml(presentOnly.join(', ')||'None')}<br><b>Past-only IDs (no present position; not plotted):</b> ${escapeHtml(listedPastOnly)}`;
-  } catch(error) {
-    ui.status.textContent=`Unable to run: ${error.message}`;
-  } finally {
-    ui.run.disabled=false;
   }
-}
 
-async function saveSnapshot() {
-  if(!map || !survey){ui.mapStatus.textContent='Run the survey first to create a map.';return;}
-  ui.snapshot.disabled=true;ui.mapStatus.textContent='Creating JPEG…';
-  try {
-    const fileName=`Mine_pillar_snapshot_${new Date().toISOString().replace(/[-:TZ.]/g,'').slice(0,14)}.jpg`;
-    const saveHandle=await chooseSaveLocation(fileName,'image/jpeg',['.jpg','.jpeg'],'JPEG image');
-    if(typeof html2canvas==='undefined') throw new Error('Snapshot library did not load. Check internet access.');
-    placeLabels();
-    if(gridOn) drawGrid();
-    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-    const canvas=await html2canvas(map.getContainer(),{
-      useCORS:true,allowTaint:false,scale:2,backgroundColor:'#fff',logging:false,
-      ignoreElements:el=>el.classList?.contains('leaflet-control-zoom')
-    });
-    const blob=await new Promise((resolve,reject)=>canvas.toBlob(result=>result?resolve(result):reject(new Error('Could not create JPEG image.')),'image/jpeg',.95));
-    await saveBlob(blob,fileName,saveHandle);
-    ui.mapStatus.textContent=saveHandle?'Snapshot saved.':'Snapshot downloaded as JPEG.';
-  } catch(error) {ui.mapStatus.textContent=error.name==='AbortError'?'Snapshot save cancelled.':`Snapshot failed: ${error.message}`;}
-  finally {ui.snapshot.disabled=false;}
-}
-
-async function exportReport() {
-  if(!survey){ui.mapStatus.textContent='Run the survey first to prepare the report.';return;}
-  if(typeof ExcelJS==='undefined'){ui.mapStatus.textContent='Excel export library did not load. Check internet access.';return;}
-  let saveHandle;
-  try {
-    const fileName=`Report_${new Date().toISOString().slice(0,10).replaceAll('-','')}.xlsx`;
-    saveHandle=await chooseSaveLocation(fileName,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',['.xlsx'],'Excel workbook');
-  } catch(error) {
-    ui.mapStatus.textContent=error.name==='AbortError'?'Report save cancelled.':`Could not open save dialog: ${error.message}`;
-    return;
+  function parseCsv(text) {
+    const rows = [];
+    let row = [];
+    let field = '';
+    let quoted = false;
+    const input = text.replace(/^\uFEFF/, '');
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (quoted) {
+        if (ch === '"' && input[i + 1] === '"') { field += '"'; i++; }
+        else if (ch === '"') quoted = false;
+        else field += ch;
+      } else if (ch === '"' && field.length === 0) quoted = true;
+      else if (ch === ',') { row.push(field); field = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && input[i + 1] === '\n') i++;
+        row.push(field); field = '';
+        if (row.some((part) => part.trim() !== '')) rows.push(row);
+        row = [];
+      } else field += ch;
+    }
+    row.push(field);
+    if (row.some((part) => part.trim() !== '')) rows.push(row);
+    if (quoted) throw new Error('The CSV contains an unclosed quoted field.');
+    if (!rows.length) throw new Error('The CSV file is empty.');
+    return rows;
   }
-  const rows=survey.rows;
-  const col=[
-    ['ID','Pillar ID'],['Date_past','Past Date'],['Easting_past','Easting'],['Northing_past','Northing'],['Elevation_past','Elevation'],
-    ['Date_present','Present Date'],['Easting_present','Easting'],['Northing_present','Northing'],['Elevation_present','Elevation'],
-    ['dXY','Horizontal Displacement (mm)'],['dZ','Vertical Displacement (mm)'],['TD','Total Displacement (mm)'],['TD/n_days','Rate (mm/Day)'],['bearing','Bearing (Degrees)']
-  ];
-  const workbook=new ExcelJS.Workbook();
-  const sheet=workbook.addWorksheet('Pillar Monitoring Report');
-  sheet.columns=col.map(([key,header])=>({key,header}));
-  sheet.getRow(1).height=45;
-  sheet.getRow(1).eachCell(cell=>{
-    cell.font={name:'Calibri',size:11,bold:true,color:{argb:'FFFFFFFF'}};
-    cell.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF0070C0'}};
-    cell.alignment={vertical:'middle',wrapText:true};
-    cell.border={top:{style:'thin',color:{argb:'FF000000'}},left:{style:'thin',color:{argb:'FF000000'}},bottom:{style:'thin',color:{argb:'FF000000'}},right:{style:'thin',color:{argb:'FF000000'}}};
-  });
-  rows.forEach(row=>{
-    const vals={
-      ID:String(row.ID),Date_past:row.Date_past||null,
-      Easting_past:row.Easting_past,Northing_past:row.Northing_past,Elevation_past:row.Elevation_past,
-      Date_present:row.Date_present,Easting_present:row.Easting_present,Northing_present:row.Northing_present,
-      Elevation_present:row.Elevation_present,dXY:round2(row.dXY),dZ:round2(row.dZ),TD:round2(row.TD),
-      'TD/n_days':round2(row['TD/n_days']),bearing:round2(row.bearing)
+
+  function parseDate(value) {
+    const match = String(value).trim().match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (!match) return null;
+    const day = Number(match[1]), month = Number(match[2]), year = Number(match[3]);
+    const date = new Date(0);
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCFullYear(year, month - 1, day);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+    return date;
+  }
+
+  function analyzeCsv(text) {
+    const rows = parseCsv(text);
+    const headers = rows[0].map((value) => value.trim().replace(/^\uFEFF/, ''));
+    const indexes = Object.fromEntries(headers.map((name, index) => [name, index]));
+    const required = ['ID', 'Date', 'Rate'];
+    const missing = required.filter((name) => !(name in indexes));
+    if (missing.length) throw new Error(`The CSV must contain ID, Date, and Rate columns. Missing: ${missing.join(', ')}`);
+
+    const records = [];
+    const duplicates = new Set();
+    const seenPairs = new Set();
+    for (let i = 1; i < rows.length; i++) {
+      const cells = rows[i];
+      const id = String(cells[indexes.ID] ?? '').trim();
+      const dateText = String(cells[indexes.Date] ?? '').trim();
+      const rateText = String(cells[indexes.Rate] ?? '').trim();
+      const date = parseDate(dateText);
+      const rate = rateText === '' ? NaN : Number(rateText);
+      if (!id || !date || !Number.isFinite(rate)) {
+        throw new Error(`Invalid or missing ID, Date, or Rate in CSV row ${i + 1}. Check that dates use dd-mm-yyyy.`);
+      }
+      const key = `${id}\u0000${date.getTime()}`;
+      if (seenPairs.has(key)) duplicates.add(`${id} on ${formatDate(date)}`);
+      seenPairs.add(key);
+      records.push({ pillarId: id, date, rate });
+    }
+    if (duplicates.size) throw new Error(`Duplicate ID/date pairs found: ${[...duplicates].join(', ')}`);
+
+    const ids = [...new Set(records.map((record) => record.pillarId))];
+    return ids.map((pillarId) => analyzePillar(pillarId, records.filter((record) => record.pillarId === pillarId)));
+  }
+
+  function analyzePillar(pillarId, allRows) {
+    allRows.sort((a, b) => a.date - b.date);
+    const data = allRows.filter((row) => row.rate > 0);
+    const result = {
+      pillarId,
+      data,
+      observationsUsed: data.length,
+      nonpositiveRatesExcluded: allRows.length - data.length,
+      safetyStatus: 'Unclassified',
+      slope: NaN,
+      intercept: NaN,
+      rSquared: NaN,
+      firstDate: null,
+      lastDate: null,
+      lineZeroCrossing: null,
+      futureZeroCrossing: null,
+      status: 'Insufficient data: need at least two distinct dates'
     };
-    const out=sheet.addRow(vals);
-    const rate=row['TD/n_days'];
-    const fill=Number.isFinite(rate)&&rate>5?'FFFF7D7D':Number.isFinite(rate)&&rate>=3?'FFFFFF85':null;
-    out.eachCell({includeEmpty:true},cell=>{
-      cell.font={name:'Calibri',size:11,bold:Number.isFinite(rate)&&rate>=3,color:{argb:'FF000000'}};
-      cell.border={top:{style:'thin',color:{argb:'FF000000'}},left:{style:'thin',color:{argb:'FF000000'}},bottom:{style:'thin',color:{argb:'FF000000'}},right:{style:'thin',color:{argb:'FF000000'}}};
-      if(fill)cell.fill={type:'pattern',pattern:'solid',fgColor:{argb:fill}};
-    });
-    out.getCell(2).numFmt='dd-mm-yyyy';out.getCell(6).numFmt='dd-mm-yyyy';
-  });
-  sheet.columns.forEach(column=>{
-    let max=0;
-    column.eachCell({includeEmpty:true},cell=>{max=Math.max(max,String(cell.value??'').length);});
-    column.width=max+2;
-  });
-  const buffer=await workbook.xlsx.writeBuffer();
-  try {
-    await saveBlob(new Blob([buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),
-      `Report_${new Date().toISOString().slice(0,10).replaceAll('-','')}.xlsx`,saveHandle);
-    ui.mapStatus.textContent=saveHandle?'Excel report saved.':'Excel report downloaded.';
-  } catch(error) {ui.mapStatus.textContent=`Could not save report: ${error.message}`;}
-}
+    if (data.length < 2) return result;
 
-function round2(value){return Number.isFinite(value)?Math.round((value+Number.EPSILON)*100)/100:null;}
-async function chooseSaveLocation(name,mimeType,extensions,description){
-  if(typeof window.showSaveFilePicker!=='function') return null;
-  return window.showSaveFilePicker({suggestedName:name,types:[{description,accept:{[mimeType]:extensions}}]});
-}
-async function saveBlob(blob,name,handle){
-  if(handle){const writable=await handle.createWritable();await writable.write(blob);await writable.close();return;}
-  const a=document.createElement('a');const url=URL.createObjectURL(blob);a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);
-}
+    const firstDate = data[0].date;
+    const lastDate = data[data.length - 1].date;
+    const x = data.map((row) => (row.date - firstDate) / DAY_MS);
+    const y = data.map((row) => 1 / row.rate);
+    const xMean = mean(x), yMean = mean(y);
+    const denominator = x.reduce((sum, value) => sum + (value - xMean) ** 2, 0);
+    const slope = denominator ? x.reduce((sum, value, i) => sum + (value - xMean) * (y[i] - yMean), 0) / denominator : NaN;
+    const intercept = yMean - slope * xMean;
+    const fitted = x.map((value) => slope * value + intercept);
+    const residualSs = y.reduce((sum, value, i) => sum + (value - fitted[i]) ** 2, 0);
+    const totalSs = y.reduce((sum, value) => sum + (value - yMean) ** 2, 0);
+    const rSquared = totalSs > 0 ? 1 - residualSs / totalSs : NaN;
+
+    result.slope = slope;
+    result.intercept = intercept;
+    result.rSquared = rSquared;
+    result.safetyStatus = slope >= 0 ? 'Safe' : 'Unsafe';
+    result.firstDate = firstDate;
+    result.lastDate = lastDate;
+
+    const span = Math.max(...x) - Math.min(...x);
+    const maxAbs = Math.max(...y.map(Math.abs));
+    const flat = Math.abs(slope) * span <= 1e-12 * Math.max(maxAbs, 1e-12);
+    if (flat) {
+      result.status = 'Flat fit: no finite zero crossing';
+      return result;
+    }
+
+    const crossingDays = -intercept / slope;
+    const crossingMs = firstDate.getTime() + crossingDays * DAY_MS;
+    if (!Number.isFinite(crossingMs) || Math.abs(crossingMs) > 8.64e15) {
+      result.status = 'Zero crossing outside supported date range';
+      return result;
+    }
+    const crossingDate = new Date(crossingMs);
+    result.lineZeroCrossing = crossingDate;
+    if (slope > 0) result.status = 'Rising fit: no future zero crossing';
+    else if (crossingDate <= lastDate) result.status = 'Zero crossing on/before last survey';
+    else {
+      result.status = 'Future zero crossing';
+      result.futureZeroCrossing = crossingDate;
+    }
+    return result;
+  }
+
+  function mean(values) { return values.reduce((sum, value) => sum + value, 0) / values.length; }
+  function formatDate(date) {
+    if (!date) return '';
+    return `${String(date.getUTCDate()).padStart(2, '0')}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${date.getUTCFullYear()}`;
+  }
+  function formatGeneral(value) {
+    if (!Number.isFinite(value)) return 'nan';
+    if (value === 0) return '0';
+    const abs = Math.abs(value);
+    if (abs >= 1e7 || abs < 1e-4) return value.toExponential(6).replace(/\.?0+e/, 'e').replace('e+', 'e');
+    return Number(value.toPrecision(7)).toString();
+  }
+  function formatEquation(result) {
+    if (!result.firstDate || !Number.isFinite(result.slope)) return `${result.pillarId} (${result.safetyStatus}): ${result.status}`;
+    return `${result.pillarId} (${result.safetyStatus}): 1/Rate = ${formatGeneral(result.slope)} × days + ${formatGeneral(result.intercept)}; days since ${formatDate(result.firstDate)}`;
+  }
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+
+  function showResult(result) {
+    if (!result) return;
+    activeResult = result;
+    ui.equation.textContent = formatEquation(result);
+    drawChart(ui.graph, result);
+  }
+
+  function drawChart(canvas, result) {
+    const ctx = canvas.getContext('2d');
+    const width = canvas.width, height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, width, height);
+    ctx.font = '18px Arial, sans-serif'; ctx.fillStyle = '#555'; ctx.textAlign = 'center';
+    if (!result) {
+      ctx.fillText('Select a CSV file, then click Run Code', width / 2, height / 2);
+      return;
+    }
+
+    const left = 100, right = width - 38, top = 68, bottom = height - 112;
+    const plotW = right - left, plotH = bottom - top;
+    const data = result.data;
+    ctx.font = 'bold 20px Arial, sans-serif'; ctx.fillStyle = '#111'; ctx.textAlign = 'center';
+    ctx.fillText(`Pillar ${result.pillarId} — ${result.safetyStatus}`, width / 2, 32);
+    if (!data.length) {
+      ctx.font = '16px Arial, sans-serif'; ctx.fillStyle = '#555';
+      ctx.fillText('No positive rate observations are available to plot.', width / 2, height / 2);
+      return;
+    }
+
+    let minX = data[0].date.getTime(), maxX = data[data.length - 1].date.getTime();
+    if (result.futureZeroCrossing) maxX = Math.max(maxX, result.futureZeroCrossing.getTime());
+    if (maxX === minX) { minX -= DAY_MS / 2; maxX += DAY_MS / 2; }
+    const xSpan = maxX - minX;
+    const yValues = [0, REFERENCE_INVERSE_RATE, ...data.map((row) => 1 / row.rate)];
+    if (Number.isFinite(result.slope)) {
+      yValues.push(result.intercept + result.slope * ((minX - result.firstDate.getTime()) / DAY_MS));
+      yValues.push(result.intercept + result.slope * ((Math.min(result.lastDate.getTime(), maxX) - result.firstDate.getTime()) / DAY_MS));
+    }
+    const yMinRaw = Math.min(...yValues), yMaxRaw = Math.max(...yValues);
+    const yPad = Math.max((yMaxRaw - yMinRaw) * 0.12, 0.04);
+    const yMin = yMinRaw - yPad, yMax = yMaxRaw + yPad;
+    const px = (dateMs) => left + (dateMs - minX) / xSpan * plotW;
+    const py = (value) => bottom - (value - yMin) / (yMax - yMin) * plotH;
+
+    ctx.lineWidth = 1; ctx.font = '17px Arial, sans-serif'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 5; i++) {
+      const y = bottom - (plotH * i / 5);
+      const value = yMin + (yMax - yMin) * i / 5;
+      ctx.strokeStyle = '#d9d9d9'; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      ctx.fillStyle = '#333'; ctx.fillText(Number(value.toPrecision(3)).toString(), left - 10, y);
+    }
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= 5; i++) {
+      const dateMs = minX + xSpan * i / 5;
+      const x = px(dateMs);
+      ctx.strokeStyle = '#e5e5e5'; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+      ctx.save(); ctx.translate(x, bottom + 13); ctx.rotate(-Math.PI / 6);
+      ctx.fillStyle = '#333'; ctx.fillText(formatDate(new Date(dateMs)), 0, 0); ctx.restore();
+    }
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, bottom); ctx.lineTo(right, bottom); ctx.stroke();
+
+    const thresholdY = py(REFERENCE_INVERSE_RATE);
+    ctx.save(); ctx.strokeStyle = 'red'; ctx.lineWidth = 2; ctx.setLineDash([9, 7]);
+    ctx.beginPath(); ctx.moveTo(left, thresholdY); ctx.lineTo(right, thresholdY); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = '#111'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom'; ctx.font = '15px Arial, sans-serif';
+    ctx.fillText(`THRESHOLD RATE = ${REFERENCE_RATE} mm/day`, left + 8, thresholdY - 4);
+    const zeroY = py(0); ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(left, zeroY); ctx.lineTo(right, zeroY); ctx.stroke();
+
+    if (Number.isFinite(result.slope)) {
+      ctx.strokeStyle = 'darkorange'; ctx.lineWidth = 2.5; ctx.beginPath();
+      data.forEach((row, index) => {
+        const fitted = result.slope * ((row.date.getTime() - result.firstDate.getTime()) / DAY_MS) + result.intercept;
+        if (index === 0) ctx.moveTo(px(row.date.getTime()), py(fitted)); else ctx.lineTo(px(row.date.getTime()), py(fitted));
+      });
+      ctx.stroke();
+      if (result.futureZeroCrossing) {
+        const lastY = result.slope * ((result.lastDate.getTime() - result.firstDate.getTime()) / DAY_MS) + result.intercept;
+        ctx.save(); ctx.strokeStyle = 'darkorange'; ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]);
+        ctx.beginPath(); ctx.moveTo(px(result.lastDate.getTime()), py(lastY)); ctx.lineTo(px(result.futureZeroCrossing.getTime()), py(0)); ctx.stroke(); ctx.restore();
+        const crossX = px(result.futureZeroCrossing.getTime());
+        ctx.strokeStyle = 'crimson'; ctx.lineWidth = 3; ctx.beginPath();
+        ctx.moveTo(crossX - 8, zeroY - 8); ctx.lineTo(crossX + 8, zeroY + 8);
+        ctx.moveTo(crossX + 8, zeroY - 8); ctx.lineTo(crossX - 8, zeroY + 8); ctx.stroke();
+        ctx.fillStyle = 'crimson'; ctx.textAlign = 'right'; ctx.textBaseline = 'bottom'; ctx.font = '16px Arial, sans-serif';
+        ctx.fillText(`Probable failure date: ${formatDate(result.futureZeroCrossing)}`, Math.min(right, crossX - 10), zeroY - 14);
+      }
+    }
+    for (const row of data) {
+      const x = px(row.date.getTime()), y = py(1 / row.rate);
+      ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fillStyle = 'royalblue'; ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.stroke();
+    }
+
+    // Draw the complete, bold plot frame after the data so its top and right edges remain visible.
+    ctx.save(); ctx.setLineDash([]); ctx.strokeStyle = '#111'; ctx.lineWidth = 2.5;
+    ctx.strokeRect(left, top, plotW, plotH); ctx.restore();
+
+    ctx.save(); ctx.fillStyle = '#111'; ctx.font = '20px Arial, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('Date (dd-mm-yyyy)', left + plotW / 2, height - 28);
+    ctx.translate(24, top + plotH / 2); ctx.rotate(-Math.PI / 2); ctx.fillText('1 / Rate', 0, 0); ctx.restore();
+    drawLegend(ctx, result, { left, right, top });
+  }
+
+  function drawLegend(ctx, result, plot) {
+    const items = [{ label: 'Observed 1/Rate', color: 'royalblue', shape: 'dot' }];
+    if (Number.isFinite(result?.slope)) items.push({ label: `Best-fit line (R² = ${Number.isFinite(result.rSquared) ? result.rSquared.toFixed(3) : 'nan'})`, color: 'darkorange', shape: 'line' });
+    if (result?.futureZeroCrossing) items.push({ label: 'Linear extrapolation', color: 'darkorange', shape: 'dash' });
+    items.push({ label: '1 / Rate = 0.33', color: 'red', shape: 'dash' });
+    ctx.font = '14px Arial, sans-serif';
+    const padX = 12, padY = 9, swatchWidth = 28, rowHeight = 23;
+    const labelWidth = Math.max(...items.map((item) => ctx.measureText(item.label).width));
+    const boxWidth = padX * 2 + swatchWidth + 8 + labelWidth;
+    const boxHeight = padY * 2 + items.length * rowHeight;
+    const boxX = plot.right - boxWidth - 10;
+    const boxY = plot.top + 10;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,.94)'; ctx.strokeStyle = '#bdbdbd'; ctx.lineWidth = 1;
+    ctx.fillRect(boxX, boxY, boxWidth, boxHeight); ctx.strokeRect(boxX, boxY, boxWidth, boxHeight);
+    for (const item of items) {
+      const y = boxY + padY + items.indexOf(item) * rowHeight + rowHeight / 2;
+      const x = boxX + padX;
+      if (item.shape === 'dot') { ctx.fillStyle = item.color; ctx.beginPath(); ctx.arc(x + 7, y, 5, 0, 2 * Math.PI); ctx.fill(); }
+      else {
+        ctx.save(); ctx.strokeStyle = item.color; ctx.lineWidth = 2;
+        if (item.shape === 'dash') ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24, y); ctx.stroke(); ctx.restore();
+      }
+      ctx.fillStyle = '#222'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText(item.label, x + swatchWidth + 8, y);
+    }
+    ctx.restore();
+  }
+
+  function renderHighRes(result, width = 1800) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = Math.round(width * 0.52);
+    drawChart(canvas, result);
+    return canvas;
+  }
+
+  async function saveCurrentGraph() {
+    if (!activeResult) return;
+    const fileName = `Pillar_${safeFileName(activeResult.pillarId)}.jpg`;
+    try {
+      const handle = await chooseSaveLocation(fileName, 'image/jpeg', ['.jpg', '.jpeg'], 'JPEG image');
+      const blob = await canvasBlob(renderHighRes(activeResult, 3000), 'image/jpeg', 0.95);
+      await saveBlob(blob, fileName, handle);
+      setFeedback(handle ? `Graph saved: ${fileName}` : `Graph downloaded: ${fileName}`);
+    } catch (error) {
+      if (error.name === 'AbortError') setFeedback('Graph save cancelled.');
+      else setFeedback(`Could not save graph: ${error.message}`, true);
+    }
+  }
+
+  async function exportCategory(classification) {
+    const filtered = results.filter((result) => result.safetyStatus === classification);
+    if (!filtered.length) { setFeedback(`There are no ${classification.toLowerCase()} pillar graphs to export.`, true); return; }
+    if (typeof JSZip === 'undefined') { setFeedback('The Word export library did not load. Check your internet connection and refresh.', true); return; }
+    const title = classification === 'Safe' ? 'Safe Pillar Graphs' : 'Unsafe pillar Graphs';
+    const fileName = `${title.replace(/[^A-Za-z0-9]+/g, '_')}.docx`;
+    try {
+      const handle = await chooseSaveLocation(fileName, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', ['.docx'], 'Word document');
+      const blob = await createGraphDocument(filtered, title);
+      await saveBlob(blob, fileName, handle);
+      setFeedback(`Saved ${filtered.length} ${classification.toLowerCase()} pillar graphs to ${fileName}.`);
+    } catch (error) {
+      if (error.name === 'AbortError') setFeedback('Graph document save cancelled.');
+      else setFeedback(`Could not export the Word file: ${error.message}`, true);
+    }
+  }
+
+  async function createGraphDocument(items, title) {
+    const zip = new JSZip();
+    const imageRels = [];
+    const tableRows = [];
+    const widthEmu = 2743200;
+    const heightEmu = Math.round(widthEmu * 5.2 / 10);
+    for (let rowStart = 0; rowStart < items.length; rowStart += 2) {
+      const cells = [];
+      for (let col = 0; col < 2; col++) {
+        const index = rowStart + col;
+        let content = '<w:p/>';
+        if (index < items.length) {
+          const item = items[index];
+          const imageName = `graph_${String(index + 1).padStart(3, '0')}.png`;
+          const relId = `rId${index + 1}`;
+          const png = await canvasBlob(renderHighRes(item, 1800), 'image/png');
+          zip.file(`word/media/${imageName}`, await png.arrayBuffer());
+          imageRels.push(`<Relationship Id="${relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${imageName}"/>`);
+          const alt = xmlEscape(`Pillar ${item.pillarId} graph`);
+          content = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${widthEmu}" cy="${heightEmu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${index + 1}" name="${alt}" descr="${alt}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${index + 1}" name="${alt}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${relId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${widthEmu}" cy="${heightEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+        }
+        cells.push(`<w:tc><w:tcPr><w:tcW w:w="4513" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${content}</w:tc>`);
+      }
+      tableRows.push(`<w:tr><w:trPr><w:cantSplit/></w:trPr>${cells.join('')}</w:tr>`);
+    }
+    const titleXml = xmlEscape(title);
+    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:pPr><w:jc w:val="center"/><w:keepNext/><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>${titleXml}</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4513"/><w:gridCol w:w="4513"/></w:tblGrid>${tableRows.join('')}</w:tbl><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+    const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>';
+    const rootRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+    const documentRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${imageRels.join('')}</Relationships>`;
+    zip.file('[Content_Types].xml', contentTypes);
+    zip.file('_rels/.rels', rootRels);
+    zip.file('word/document.xml', documentXml);
+    zip.file('word/_rels/document.xml.rels', documentRels);
+    return zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression: 'DEFLATE' });
+  }
+
+  async function exportReport() {
+    if (!results.length) return;
+    if (typeof ExcelJS === 'undefined') { setFeedback('Excel export library did not load. Check your internet connection and refresh.', true); return; }
+    const fileName = 'pillar_failure_prediction_report.xlsx';
+    try {
+      const handle = await chooseSaveLocation(fileName, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ['.xlsx'], 'Excel workbook');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Prediction Report');
+      const columns = [
+        ['pillarId', 'ID'], ['safetyStatus', 'Classification'], ['observationsUsed', 'Observations used'],
+        ['slope', 'Slope'], ['intercept', 'Intercept'], ['rSquared', 'R²'],
+        ['firstDate', 'First fit date'], ['lastDate', 'Last fit date'],
+        ['futureZeroCrossing', 'Future zero-crossing date'], ['status', 'Status']
+      ];
+      sheet.columns = columns.map(([key, header]) => ({ key, header }));
+      sheet.views = [{ state: 'frozen', ySplit: 1 }];
+      sheet.getRow(1).height = 22;
+      sheet.getRow(1).eachCell((cell) => {
+        cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0070C0' } };
+        cell.alignment = { horizontal: 'left', vertical: 'middle' };
+        cell.border = thinBorder();
+      });
+      for (const result of results) {
+        const row = sheet.addRow({
+          pillarId: result.pillarId,
+          safetyStatus: result.safetyStatus,
+          observationsUsed: result.observationsUsed,
+          slope: Number.isFinite(result.slope) ? result.slope : null,
+          intercept: Number.isFinite(result.intercept) ? result.intercept : null,
+          rSquared: Number.isFinite(result.rSquared) ? result.rSquared : null,
+          firstDate: formatDate(result.firstDate),
+          lastDate: formatDate(result.lastDate),
+          futureZeroCrossing: formatDate(result.futureZeroCrossing),
+          status: result.status
+        });
+        row.eachCell({ includeEmpty: true }, (cell) => {
+          cell.font = { name: 'Calibri', size: 11 };
+          cell.alignment = { horizontal: 'left', vertical: 'middle' };
+          cell.border = thinBorder();
+        });
+      }
+      sheet.columns.forEach((column) => {
+        let max = 0;
+        column.eachCell({ includeEmpty: true }, (cell) => { max = Math.max(max, String(cell.value ?? '').length); });
+        column.width = max + 2;
+      });
+      const buffer = await workbook.xlsx.writeBuffer();
+      await saveBlob(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName, handle);
+      setFeedback(handle ? `Formatted Excel report saved: ${fileName}` : `Formatted Excel report downloaded: ${fileName}`);
+    } catch (error) {
+      if (error.name === 'AbortError') setFeedback('Report save cancelled.');
+      else setFeedback(`Could not export the Excel report: ${error.message}`, true);
+    }
+  }
+
+  function thinBorder() {
+    const edge = { style: 'thin', color: { argb: 'FF000000' } };
+    return { top: edge, left: edge, bottom: edge, right: edge };
+  }
+  function xmlEscape(value) {
+    return String(value).replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[ch]));
+  }
+  function safeFileName(value) {
+    return String(value).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'pillar';
+  }
+  function canvasBlob(canvas, type, quality) {
+    return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Could not create the image file.')), type, quality));
+  }
+  async function chooseSaveLocation(name, mimeType, extensions, description) {
+    if (typeof window.showSaveFilePicker !== 'function') return null;
+    return window.showSaveFilePicker({ suggestedName: name, types: [{ description, accept: { [mimeType]: extensions } }] });
+  }
+  async function saveBlob(blob, name, handle) {
+    if (handle) {
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return;
+    }
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+})();
