@@ -1,0 +1,201 @@
+#failure-module *{ box-sizing: border-box; }
+#failure-module,
+#failure-module{ margin: 0; min-height: 100%; }
+#failure-module{
+  color: #111;
+  background: #fff;
+  font: 14px Arial, sans-serif;
+}
+#failure-module .app{
+  position: relative;
+  width: 100%;
+  max-width: 1272px;
+  margin: 12px auto 16px;
+  padding: 4px 20px 12px;
+  border: 1px solid #000;
+  background: #F2F2F2;
+}
+#failure-module .app-header{
+  position: relative;
+  display: flex;
+  min-height: 66px;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 6px;
+}
+#failure-module .brand-logo{
+  position: absolute;
+  top: 0;
+  display: block;
+  width: auto;
+  height: 64px;
+  max-width: 100%;
+  object-fit: contain;
+}
+#failure-module .tata-steel-logo{ left: -12px; }
+#failure-module .tata-group-logo{ right: -12px; }
+#failure-module .app-header h1{
+  max-width: calc(100% - 230px);
+  margin: 0;
+  color: #0070C0;
+  text-align: center;
+  font: bold 26px Calibri, Arial, sans-serif;
+}
+#failure-module .toolbar{
+  display: grid;
+  grid-template-columns: auto 150px minmax(120px, 1fr) 150px;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 2px 8px;
+}
+#failure-module .csv-label{ font-weight: bold; }
+#failure-module .file-name{
+  min-width: 0;
+  overflow: hidden;
+  color: #4a4f57;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 32px;
+}
+#failure-module .button{
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 0;
+  color: #000;
+  text-align: center;
+  font: 14px Arial, sans-serif;
+  font-weight: normal;
+  box-shadow: 0 3px 6px rgba(0,0,0,.28);
+  cursor: pointer;
+  transition: transform .08s ease, box-shadow .08s ease, background .08s ease;
+}
+#failure-module .gray-button{ background: #D9D9D9; }
+#failure-module .run-button{ background: #B9E1FF; }
+#failure-module .button:hover:not(:disabled){ filter: brightness(.97); }
+#failure-module .button:active:not(:disabled){
+  outline: none;
+  box-shadow: inset 0 2px 5px rgba(0,0,0,.32);
+  transform: translateY(2px);
+}
+#failure-module .button:focus:not(:focus-visible){ outline: none; }
+#failure-module .button:focus-visible{ outline: 2px solid #0070C0; outline-offset: 2px; }
+#failure-module .button:disabled{
+  color: #000;
+  opacity: 1;
+  filter: none;
+  cursor: not-allowed;
+}
+#failure-module .summary{
+  min-height: 0;
+  margin: 2px 4px 4px;
+  color: #30343a;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+#failure-module .summary:empty{ display: none; }
+#failure-module .graph-panel{
+  width: 100%;
+  overflow: hidden;
+  padding: 6px;
+  border: 1px solid #4c4c4c;
+  border-radius: 9px;
+  background: #fff;
+}
+#failure-module .graph-heading{
+  display: flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+#failure-module .equation{
+  min-width: 0;
+  font: 12px/1.3 monospace;
+  overflow-wrap: anywhere;
+}
+#failure-module .pillar-picker{
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+#failure-module .pillar-picker select{
+  width: 205px;
+  max-width: 38vw;
+  min-height: 32px;
+}
+#failure-module #graph{
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: hidden;
+}
+#failure-module .actions{
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 4px 2px;
+}
+#failure-module .actions .button{ min-width: 140px; }
+#failure-module .feedback{
+  min-height: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+#failure-module .feedback:empty{ display: none; }
+#failure-module .feedback.error{ color: #b00020; }
+#failure-module .feedback.success{ color: #176b2c; }
+@media (max-width: 760px){#failure-module .app{ margin-top: 10px; padding: 4px 14px 10px; }
+#failure-module .app-header{ min-height: 58px; }
+#failure-module .brand-logo{ height: 54px; }
+#failure-module .app-header h1{ font-size: 22px; }
+#failure-module .toolbar{ grid-template-columns: auto 150px minmax(80px, 1fr); }
+#failure-module #run-code{ grid-column: 2; }}
+@media (max-width: 540px){#failure-module .app{ margin-top: 8px; padding: 4px 10px 8px; }
+#failure-module .app-header{ min-height: 48px; margin-bottom: 4px; }
+#failure-module .brand-logo{ height: 44px; max-width: 42%; }
+#failure-module .tata-steel-logo{ left: -6px; }
+#failure-module .tata-group-logo{ right: -6px; }
+#failure-module .app-header h1{ max-width: calc(100% - 110px); font-size: clamp(15px, 4.4vw, 18px); }
+#failure-module .toolbar{ grid-template-columns: 1fr 1fr; gap: 7px; }
+#failure-module .csv-label{ grid-column: 1 / -1; }
+#failure-module #select-file{ grid-column: 1; }
+#failure-module .file-name{ grid-column: 2; grid-row: 2; }
+#failure-module #run-code{ grid-column: 1; grid-row: 3; }
+#failure-module .graph-heading{ align-items: flex-start; flex-direction: column; padding: 4px 0; }
+#failure-module .pillar-picker select{ max-width: calc(100vw - 110px); }
+#failure-module .actions .button{ flex: 1 1 145px; min-width: 0; }}
+@media (max-height: 650px) and (min-width: 761px){#failure-module .app{ margin-top: 6px; padding-top: 2px; }
+#failure-module .app-header{ min-height: 50px; margin-bottom: 2px; }
+#failure-module .brand-logo{ height: 48px; }
+#failure-module #graph{ max-height: calc(100vh - 280px); }}
+#failure-module{ background: transparent; }
+#failure-module .app{
+  position: relative;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+#failure-module .app-header{ display: none !important; }
+#failure-module .graph-panel{ width: 100%; }
+#failure-module #graph{
+  width: min(100%, max(220px, calc((100vh - 440px) * 1.9230769)));
+  height: auto;
+  margin: 0 auto;
+}
+@media (max-width: 540px){#failure-module #graph{ width: 100%; }}

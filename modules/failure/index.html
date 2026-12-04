@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#F2F2F2">
+  <title>Pillar Failure Prediction — Analysis</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="embed.js"></script>
+</head>
+<body class="embedded">
+  <main class="app" aria-label="Pillar Failure Prediction">
+<section class="toolbar" aria-label="CSV input and analysis controls">
+      <label class="csv-label" for="csv-file">Select CSV:</label>
+      <input id="csv-file" type="file" accept=".csv,text/csv" hidden>
+      <button id="select-file" class="button gray-button" type="button">Select file</button>
+      <span id="file-name" class="file-name">No CSV file selected</span>
+      <button id="run-code" class="button run-button" type="button" disabled>Run</button>
+    </section>
+
+    <section class="summary" aria-live="polite">
+      <div id="loaded-status"></div>
+      <div id="classification-status"></div>
+    </section>
+
+    <section class="graph-panel" aria-label="Pillar graph">
+      <div class="graph-heading">
+        <div id="equation" class="equation">Select a CSV file, then click Run.</div>
+        <label class="pillar-picker">Pillar:
+          <select id="pillar-select" disabled aria-label="Select pillar"><option value="">No results</option></select>
+        </label>
+      </div>
+      <canvas id="graph" width="1400" height="728" aria-label="Inverse rate versus date graph"></canvas>
+    </section>
+
+    <section class="actions" aria-label="Export controls">
+      <button id="save-graph" class="button gray-button" type="button" disabled>Save Graph as JPEG</button>
+      <button id="export-safe" class="button gray-button" type="button" disabled>Export Safe Graphs</button>
+      <button id="export-unsafe" class="button gray-button" type="button" disabled>Export Unsafe Graphs</button>
+      <button id="export-report" class="button gray-button" type="button" disabled>Export Report</button>
+    </section>
+    <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+  </main>
+</body>
+</html>
